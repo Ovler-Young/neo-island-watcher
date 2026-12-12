@@ -1,6 +1,5 @@
 import { InputFile } from "grammy";
 
-import { generateEpub } from "../../export/epub.ts";
 import { generatePdf } from "../../export/pdf.ts";
 import { exportToTelegraph } from "../../export/telegraph.ts";
 import { generateThreadFilename } from "../../utils/filename.ts";
@@ -12,6 +11,7 @@ import { sendDocument } from "./common/file-utils.ts";
 import { createStatusUpdater } from "./common/status-updater.ts";
 import {
 	type BatchExportFormat,
+	deliverSingleEpubs,
 	handleGetAll,
 	parseGetBatchRequest,
 } from "./get-all.ts";
@@ -159,55 +159,7 @@ export const get: CommandDefinition = {
 			}
 
 			// 3. Generate and Send EPUB
-			await updater?.forceUpdate("📚 Generating EPUB (filtered)...");
-
-			// Filtered EPUB
-			const filteredEpubBuffer = await generateEpub(
-				filteredMarkdown,
-				title,
-				async (progress) => {
-					const phaseText =
-						progress.phase === "downloading"
-							? `📥 下载图片: ${progress.current}/${progress.total}`
-							: "📚 转换中...";
-					await updater?.update(phaseText);
-				},
-			);
-
-			if (filteredEpubBuffer) {
-				const filename = generateThreadFilename(
-					threadId,
-					title,
-					"filtered",
-					"epub",
-				);
-				await sendDocument(ctx, filteredEpubBuffer, filename);
-			}
-
-			// All EPUB
-			if (allMarkdown) {
-				await updater?.forceUpdate("📚 Generating EPUB (all)...");
-				const allEpubBuffer = await generateEpub(
-					allMarkdown,
-					title,
-					async (progress) => {
-						const phaseText =
-							progress.phase === "downloading"
-								? `📥 下载图片 (all): ${progress.current}/${progress.total}`
-								: "📚 转换中...";
-						await updater?.update(phaseText);
-					},
-				);
-				if (allEpubBuffer) {
-					const filename = generateThreadFilename(
-						threadId,
-						title,
-						"all",
-						"epub",
-					);
-					await sendDocument(ctx, allEpubBuffer, filename);
-				}
-			}
+			await deliverSingleEpubs(ctx, result, updater, "delivered");
 
 			// 4. Telegraph Export
 			await updater?.forceUpdate("📤 Creating Telegraph pages...");

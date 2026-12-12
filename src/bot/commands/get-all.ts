@@ -1,6 +1,10 @@
 import type { Context } from "grammy";
 
-import { generateEpub, generateEpubVolumes } from "../../export/epub.ts";
+import {
+	type EpubProgress,
+	generateEpub,
+	generateEpubVolumes,
+} from "../../export/epub.ts";
 import { generatePdf } from "../../export/pdf.ts";
 import { groupBindings } from "../../storage/group-bindings.ts";
 import { generateThreadFilename } from "../../utils/filename.ts";
@@ -19,8 +23,12 @@ import {
 	isRangeCovered,
 	mergeSectionRanges,
 } from "./common/export-delivery.ts";
-import { fetchThreadById } from "./common/fetch-thread.ts";
+import {
+	fetchThreadById,
+	type ThreadFetchResult,
+} from "./common/fetch-thread.ts";
 import { sendDocument } from "./common/file-utils.ts";
+import type { StatusMessageUpdater } from "./common/status-updater.ts";
 import { createStatusUpdater } from "./common/status-updater.ts";
 
 export type BatchExportFormat = "md" | "pdf" | "epub";
@@ -154,13 +162,16 @@ async function deliverEpub(
 	variant: ExportVariant,
 	markdownDelivery: MarkdownDelivery,
 	state: DeliveryState,
+	onProgress?: (progress: EpubProgress) => void,
 ): Promise<void> {
-	const filename = directFilename(threadId, title, variant.name, "epub");
+	const filename = onProgress
+		? generateThreadFilename(threadId, title, variant.name, "epub")
+		: directFilename(threadId, title, variant.name, "epub");
 	const baseName = filename.slice(0, -".epub".length);
 	let data: Uint8Array | null;
 	let generationFailed = false;
 	try {
-		data = await generateEpub(variant.markdown, title);
+		data = await generateEpub(variant.markdown, title, onProgress);
 	} catch {
 		data = null;
 		generationFailed = true;
@@ -195,7 +206,7 @@ async function deliverEpub(
 					ctx,
 					data,
 					filename,
-					caption(threadId, variant.name, "epub"),
+					onProgress ? undefined : caption(threadId, variant.name, "epub"),
 				),
 			uploadVolume: (volume, volumeNumber) =>
 				sendDocument(
@@ -320,6 +331,96 @@ function rangesOverlap(
 	return a.startSection < b.endSection && b.startSection < a.endSection;
 }
 
+function exportVariants(result: ThreadFetchResult): ExportVariant[] {
+	const variants: ExportVariant[] = [
+		{
+			name: "filtered",
+			markdown: result.filteredMarkdown,
+			preamble: result.filteredPreamble,
+			sections: result.filteredSections,
+			postIds: result.filteredSectionPostIds,
+		},
+	];
+	if (
+		result.allMarkdown &&
+		result.allPreamble &&
+		result.allSections &&
+		result.allSectionPostIds
+	) {
+		variants.push({
+			name: "all",
+			markdown: result.allMarkdown,
+			preamble: result.allPreamble,
+			sections: result.allSections,
+			postIds: result.allSectionPostIds,
+		});
+	}
+	return variants;
+}
+
+export async function deliverSingleEpubs(
+	ctx: Context,
+	result: ThreadFetchResult,
+	updater: StatusMessageUpdater | null,
+	markdownDelivery: "delivered" | "not_requested",
+): Promise<void> {
+	const variants = exportVariants(result);
+	const state: DeliveryState = {
+		sent: markdownDelivery === "delivered" ? variants.length : 0,
+		issues: [],
+	};
+	for (const variant of variants) {
+		await updater?.forceUpdate(`📚 Generating EPUB (${variant.name})...`);
+		try {
+			await deliverEpub(
+				ctx,
+				result.threadId,
+				result.title,
+				variant,
+				markdownDelivery,
+				state,
+				async (progress) => {
+					const phaseText =
+						progress.phase === "downloading"
+							? `📥 下载图片${
+									variant.name === "all" ? " (all)" : ""
+								}: ${progress.current}/${progress.total}`
+							: "📚 转换中...";
+					await updater?.update(phaseText);
+				},
+			);
+		} catch (error) {
+			const filename = generateThreadFilename(
+				result.threadId,
+				result.title,
+				variant.name,
+				"epub",
+			);
+			const issue = fullRangeIssue(
+				result.threadId,
+				variant,
+				"epub",
+				classifyDeliveryError(error, "conversion").category,
+				filename,
+			);
+			await deliverEpubFallback(
+				ctx,
+				result.threadId,
+				variant,
+				markdownDelivery,
+				filename.slice(0, -".epub".length),
+				[issue],
+				state,
+			);
+		}
+	}
+	if (state.issues.length) {
+		for (const message of buildDeliveryReport(state.sent, state.issues)) {
+			await ctx.reply(message);
+		}
+	}
+}
+
 export async function handleGetAll(
 	ctx: Context,
 	formats: BatchExportFormat[],
@@ -364,29 +465,7 @@ export async function handleGetAll(
 
 		const updater = createStatusUpdater(ctx.api, chatId, result.statusMsg);
 		try {
-			const variants: ExportVariant[] = [
-				{
-					name: "filtered",
-					markdown: result.filteredMarkdown,
-					preamble: result.filteredPreamble,
-					sections: result.filteredSections,
-					postIds: result.filteredSectionPostIds,
-				},
-			];
-			if (
-				result.allMarkdown &&
-				result.allPreamble &&
-				result.allSections &&
-				result.allSectionPostIds
-			) {
-				variants.push({
-					name: "all",
-					markdown: result.allMarkdown,
-					preamble: result.allPreamble,
-					sections: result.allSections,
-					postIds: result.allSectionPostIds,
-				});
-			}
+			const variants = exportVariants(result);
 
 			for (const variant of variants) {
 				let markdownDelivery: MarkdownDelivery = formats.includes("md")
