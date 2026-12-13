@@ -170,41 +170,53 @@ async function deliverEpub(
 		? generateThreadFilename(threadId, title, variant.name, "epub")
 		: directFilename(threadId, title, variant.name, "epub");
 	const baseName = filename.slice(0, -".epub".length);
-	let data: Uint8Array | null;
-	let generationFailed = false;
-	let memoryFailed = false;
-	try {
-		data = await generateEpub(variant.markdown, title, onProgress);
-	} catch (error) {
-		data = null;
-		memoryFailed = error instanceof EpubMemoryError;
-		generationFailed = true;
-	}
+	const epubIssues: ExportDeliveryIssue[] = [];
+	let nextNumber = 1;
+	const volumeName = (number: number) =>
+		`${baseName}_volume_${String(number).padStart(3, "0")}.epub`;
 
-	let epubIssues: ExportDeliveryIssue[];
-	if (memoryFailed && variant.sections.length > 0) {
-		epubIssues = [];
-		let nextNumber = 1;
-		const deliverRange = async (start: number, end: number): Promise<void> => {
-			let part: Uint8Array | null;
-			try {
-				part = await generateEpub(
-					renderThreadMarkdown(
-						variant.preamble,
-						variant.sections.slice(start, end),
-					),
-					title,
-				);
-			} catch (error) {
-				if (error instanceof EpubMemoryError && end - start > 1) {
-					const middle = start + Math.floor((end - start) / 2);
-					await deliverRange(start, middle);
-					await deliverRange(middle, end);
-					return;
-				}
-				part = null;
+	const deliverRange = async (
+		start: number,
+		end: number,
+		root = false,
+	): Promise<void> => {
+		let data: Uint8Array | null;
+		let generationFailed = false;
+		let memoryFailed = false;
+		try {
+			data = await generateEpub(
+				root
+					? variant.markdown
+					: renderThreadMarkdown(
+							variant.preamble,
+							variant.sections.slice(start, end),
+						),
+				title,
+				root ? onProgress : undefined,
+			);
+		} catch (error) {
+			if (error instanceof EpubMemoryError && end - start > 1) {
+				const middle = start + Math.floor((end - start) / 2);
+				await deliverRange(start, middle);
+				await deliverRange(middle, end);
+				return;
 			}
-			if (!part) {
+			data = null;
+			memoryFailed = error instanceof EpubMemoryError;
+			generationFailed = true;
+		}
+		if (!data) {
+			if (root && !(memoryFailed && end - start === 1)) {
+				epubIssues.push(
+					fullRangeIssue(
+						threadId,
+						variant,
+						"epub",
+						generationFailed ? "generation_failure" : "unavailable",
+						filename,
+					),
+				);
+			} else {
 				epubIssues.push(
 					mapEpubIssue(threadId, variant, filename, {
 						kind: "generation",
@@ -213,117 +225,62 @@ async function deliverEpub(
 						endSection: end,
 					}),
 				);
-				return;
 			}
-			const currentPart = part;
-			const volumeName = (number: number) =>
-				`${baseName}_volume_${String(number).padStart(3, "0")}.epub`;
-			const firstNumber = nextNumber;
-			const result = await uploadEpubDirectly({
-				fullData: currentPart,
-				sectionCount: end - start,
-				generateVolumes: (offset, cap) =>
-					generateEpubVolumes(
-						variant.preamble,
-						variant.sections.slice(start + offset, end),
-						title,
-						cap,
-						undefined,
-						offset,
-					),
-				uploadFull: () =>
-					sendDocument(
-						ctx,
-						currentPart,
-						volumeName(firstNumber),
-						caption(threadId, variant.name, "epub", firstNumber),
-					),
-				uploadVolume: (volume, number) =>
-					sendDocument(
-						ctx,
-						volume,
-						volumeName(firstNumber + number - 1),
-						caption(threadId, variant.name, "epub", firstNumber + number - 1),
-					),
-				fullFilename: volumeName(firstNumber),
-				volumeFilename: (number) => volumeName(firstNumber + number - 1),
-			});
-			state.sent += result.sentFiles;
-			nextNumber += Math.max(
-				1,
-				result.sentFiles +
-					result.issues.filter((issue) => issue.volumeNumber !== undefined)
-						.length,
-			);
-			for (const issue of result.issues)
-				epubIssues.push(
-					mapEpubIssue(threadId, variant, filename, {
-						...issue,
-						startSection: start + issue.startSection,
-						endSection: start + issue.endSection,
-					}),
-				);
-		};
-		const middle = Math.floor(variant.sections.length / 2);
-		if (middle > 0) {
-			await deliverRange(0, middle);
-			await deliverRange(middle, variant.sections.length);
-		} else {
-			epubIssues.push(
-				mapEpubIssue(threadId, variant, filename, {
-					kind: "generation",
-					category: "conversion",
-					startSection: 0,
-					endSection: 1,
-				}),
-			);
+			return;
 		}
-	} else if (!data) {
-		epubIssues = [
-			fullRangeIssue(
-				threadId,
-				variant,
-				"epub",
-				generationFailed ? "generation_failure" : "unavailable",
-				filename,
-			),
-		];
-	} else {
+		const part = data;
+		const firstNumber = nextNumber;
 		const result = await uploadEpubDirectly({
-			fullData: data,
-			sectionCount: variant.sections.length,
-			generateVolumes: (startSection, maxBytes) =>
+			fullData: part,
+			sectionCount: end - start,
+			generateVolumes: (offset, cap) =>
 				generateEpubVolumes(
 					variant.preamble,
-					variant.sections.slice(startSection),
+					variant.sections.slice(start + offset, end),
 					title,
-					maxBytes,
+					cap,
 					undefined,
-					startSection,
+					offset,
 				),
 			uploadFull: () =>
 				sendDocument(
 					ctx,
-					data,
-					filename,
-					onProgress ? undefined : caption(threadId, variant.name, "epub"),
+					part,
+					root ? filename : volumeName(firstNumber),
+					root
+						? onProgress
+							? undefined
+							: caption(threadId, variant.name, "epub")
+						: caption(threadId, variant.name, "epub", firstNumber),
 				),
-			uploadVolume: (volume, volumeNumber) =>
+			uploadVolume: (volume, number) =>
 				sendDocument(
 					ctx,
 					volume,
-					`${baseName}_volume_${String(volumeNumber).padStart(3, "0")}.epub`,
-					caption(threadId, variant.name, "epub", volumeNumber),
+					volumeName(firstNumber + number - 1),
+					caption(threadId, variant.name, "epub", firstNumber + number - 1),
 				),
-			fullFilename: filename,
-			volumeFilename: (volumeNumber) =>
-				`${baseName}_volume_${String(volumeNumber).padStart(3, "0")}.epub`,
+			fullFilename: root ? filename : volumeName(firstNumber),
+			volumeFilename: (number) => volumeName(firstNumber + number - 1),
 		});
 		state.sent += result.sentFiles;
-		epubIssues = result.issues.map((issue) =>
-			mapEpubIssue(threadId, variant, filename, issue),
+		nextNumber += Math.max(
+			1,
+			result.sentFiles +
+				result.issues.filter((issue) => issue.volumeNumber !== undefined)
+					.length,
 		);
-	}
+		for (const issue of result.issues) {
+			epubIssues.push(
+				mapEpubIssue(threadId, variant, filename, {
+					...issue,
+					startSection: start + issue.startSection,
+					endSection: start + issue.endSection,
+				}),
+			);
+		}
+	};
+	await deliverRange(0, variant.sections.length, true);
 
 	if (epubIssues.length === 0) return;
 	await deliverEpubFallback(

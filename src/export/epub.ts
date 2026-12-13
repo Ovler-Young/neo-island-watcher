@@ -37,34 +37,22 @@ export async function generateEpubVolumes(
 	const volumes: EpubVolume[] = [];
 	const oversizedSectionIndexes: number[] = [];
 	const memorySectionIndexes: number[] = [];
-	let memoryFailure = false;
 
-	async function renderCandidate(
-		start: number,
-		end: number,
-	): Promise<Uint8Array | null> {
+	async function renderRange(start: number, end: number): Promise<void> {
 		let data: Uint8Array | null;
+		let memoryFailure = false;
 		try {
 			data = await render(
 				renderThreadMarkdown(preamble, sections.slice(start, end)),
 				title,
 			);
+			if (!data) throw new Error("EPUB volume conversion failed");
+			if (data.length > maxBytes) data = null;
 		} catch (error) {
-			if (error instanceof EpubMemoryError) {
-				memoryFailure = true;
-				return null;
-			}
-			throw error;
+			if (!(error instanceof EpubMemoryError)) throw error;
+			memoryFailure = true;
+			data = null;
 		}
-		if (!data) {
-			throw new Error("EPUB volume conversion failed");
-		}
-		return data.length <= maxBytes ? data : null;
-	}
-
-	async function renderRange(start: number, end: number): Promise<void> {
-		memoryFailure = false;
-		const data = await renderCandidate(start, end);
 		if (data) {
 			volumes.push({
 				data,
@@ -92,6 +80,7 @@ export async function generateEpubVolumes(
 /**
  * Convert markdown to EPUB using pandoc.
  * Returns the EPUB as a Uint8Array, or null if conversion fails.
+ * Throws EpubMemoryError when pandoc exhausts memory.
  */
 export async function convertMarkdownToEpub(
 	markdown: string,
@@ -168,6 +157,7 @@ export async function convertMarkdownToEpub(
  * Generate an EPUB from markdown content.
  * Downloads images to local cache and converts to EPUB using pandoc.
  * Returns null if pandoc is not available or conversion fails.
+ * Throws EpubMemoryError when pandoc exhausts memory.
  */
 export async function generateEpub(
 	markdown: string,
