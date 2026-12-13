@@ -1,4 +1,4 @@
-import { generateEpubVolumes } from "./epub.ts";
+import { EpubMemoryError, generateEpubVolumes } from "./epub.ts";
 
 function assert(condition: boolean, message: string): asserts condition {
 	if (!condition) throw new Error(message);
@@ -71,5 +71,25 @@ Deno.test("EPUB volumes report an indivisible section and keep adjacent sections
 	assert(
 		result.volumes.map((volume) => volume.data[0] - 1).join(",") === "0,2",
 		"adjacent deliverable sections were dropped",
+	);
+});
+
+Deno.test("EPUB volumes split after a memory exhaustion during conversion", async () => {
+	const result = await generateEpubVolumes(
+		"# Thread\n\n",
+		["one", "two"],
+		"Thread",
+		100,
+		(markdown) => {
+			if (markdown.includes("one") && markdown.includes("two"))
+				throw new EpubMemoryError();
+			return Promise.resolve(
+				new Uint8Array([markdown.includes("one") ? 1 : 2]),
+			);
+		},
+	);
+	assert(
+		result.volumes.map((volume) => volume.data[0]).join(",") === "1,2",
+		"memory split lost or reordered sections",
 	);
 });

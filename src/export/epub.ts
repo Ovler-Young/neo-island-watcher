@@ -7,6 +7,8 @@ import { isPandocAvailable } from "./pdf.ts";
 
 export type EpubProgress = ImageProgress;
 
+export class EpubMemoryError extends Error {}
+
 export interface EpubVolume {
 	data: Uint8Array;
 	startSection: number;
@@ -16,6 +18,7 @@ export interface EpubVolume {
 export interface EpubVolumeResult {
 	volumes: EpubVolume[];
 	oversizedSectionIndexes: number[];
+	memorySectionIndexes?: number[];
 }
 
 type EpubRenderer = (
@@ -33,15 +36,26 @@ export async function generateEpubVolumes(
 ): Promise<EpubVolumeResult> {
 	const volumes: EpubVolume[] = [];
 	const oversizedSectionIndexes: number[] = [];
+	const memorySectionIndexes: number[] = [];
+	let memoryFailure = false;
 
 	async function renderCandidate(
 		start: number,
 		end: number,
 	): Promise<Uint8Array | null> {
-		const data = await render(
-			renderThreadMarkdown(preamble, sections.slice(start, end)),
-			title,
-		);
+		let data: Uint8Array | null;
+		try {
+			data = await render(
+				renderThreadMarkdown(preamble, sections.slice(start, end)),
+				title,
+			);
+		} catch (error) {
+			if (error instanceof EpubMemoryError) {
+				memoryFailure = true;
+				return null;
+			}
+			throw error;
+		}
 		if (!data) {
 			throw new Error("EPUB volume conversion failed");
 		}
@@ -49,6 +63,7 @@ export async function generateEpubVolumes(
 	}
 
 	async function renderRange(start: number, end: number): Promise<void> {
+		memoryFailure = false;
 		const data = await renderCandidate(start, end);
 		if (data) {
 			volumes.push({
@@ -59,7 +74,9 @@ export async function generateEpubVolumes(
 			return;
 		}
 		if (end - start === 1) {
-			oversizedSectionIndexes.push(sectionOffset + start);
+			(memoryFailure ? memorySectionIndexes : oversizedSectionIndexes).push(
+				sectionOffset + start,
+			);
 			return;
 		}
 
@@ -69,7 +86,7 @@ export async function generateEpubVolumes(
 	}
 
 	if (sections.length > 0) await renderRange(0, sections.length);
-	return { volumes, oversizedSectionIndexes };
+	return { volumes, oversizedSectionIndexes, memorySectionIndexes };
 }
 
 /**
@@ -83,6 +100,9 @@ export async function convertMarkdownToEpub(
 	try {
 		const command = new Deno.Command("pandoc", {
 			args: [
+				"+RTS",
+				"-M192m",
+				"-RTS",
 				"-f",
 				"markdown",
 				"-t",
@@ -101,26 +121,44 @@ export async function convertMarkdownToEpub(
 
 		// Write markdown to stdin with error handling
 		const encoder = new TextEncoder();
+		const output = process.output();
+		let writeError: unknown;
 		try {
 			const writer = process.stdin.getWriter();
 			await writer.write(encoder.encode(markdown));
 			await writer.close();
 		} catch (stdinError) {
-			console.error("Failed to write to pandoc stdin:", stdinError);
-			return null;
+			writeError = stdinError;
 		}
 
-		const { success, stdout, stderr } = await process.output();
+		const { success, stdout, stderr, code, signal } = await output;
 
 		if (!success) {
 			const errorText = new TextDecoder().decode(stderr);
-			console.error("Pandoc EPUB conversion failed:", errorText);
+			console.error("Pandoc EPUB conversion failed:", {
+				code,
+				signal,
+				stderr: errorText,
+				writeError,
+			});
+			if (
+				errorText.includes("Heap exhausted") ||
+				code === 137 ||
+				signal === "SIGKILL"
+			) {
+				throw new EpubMemoryError("Pandoc EPUB memory exhausted");
+			}
 			return null;
 		}
 
+		if (writeError) {
+			console.error("Failed to write to pandoc stdin:", writeError);
+			return null;
+		}
 		console.log("Pandoc EPUB conversion has been completed");
 		return stdout;
 	} catch (error) {
+		if (error instanceof EpubMemoryError) throw error;
 		console.error("Failed to run pandoc for EPUB:", error);
 		return null;
 	}

@@ -171,6 +171,16 @@ export async function uploadEpubDirectly(
 			}
 		}
 
+		for (const index of generated.memorySectionIndexes ?? []) {
+			if (retryFrom !== undefined && index >= retryFrom) continue;
+			issues.push({
+				kind: "generation",
+				category: "conversion",
+				startSection: index,
+				endSection: index + 1,
+			});
+		}
+
 		for (const index of generated.oversizedSectionIndexes) {
 			if (retryFrom !== undefined && index >= retryFrom) continue;
 			issues.push({
